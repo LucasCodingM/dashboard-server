@@ -1,3 +1,6 @@
+mod charts;
+mod docker;
+mod metrics;
 mod utils;
 mod state;
 mod templates;
@@ -17,6 +20,7 @@ fn monitor_consumption() {
     // Thread de monitoring de la consommation électrique (RAPL)
     std::thread::spawn(|| {
         let path = "/sys/class/powercap/intel-rapl/intel-rapl:0/energy_uj";
+        let mut error_logged = false;
         loop {
             match std::fs::read_to_string(path) {
                 Ok(content1) => {
@@ -24,8 +28,8 @@ fn monitor_consumption() {
                         std::thread::sleep(std::time::Duration::from_secs(1));
                         if let Ok(content2) = std::fs::read_to_string(path) {
                             if let Ok(e2) = content2.trim().parse::<u64>() {
-                                // Gestion du wrap-around du compteur (u64)
-                                let diff = if e2 >= e1 { e2 - e1 } else { (u64::MAX - e1) + e2 };
+                                // Le compteur est revenu à zéro : mesure inutilisable
+                                let Some(diff) = e2.checked_sub(e1) else { continue };
                                 let pkg_watts = diff as f32 / 1_000_000.0;
                                 
                                 // Formule: Ptotale = (Ppowerstat + Cfixes) * Kalim
@@ -37,12 +41,11 @@ fn monitor_consumption() {
                     }
                 },
                 Err(e) => {
-                    eprintln!("Erreur lecture RAPL: {}", e);
-                    if e.kind() == std::io::ErrorKind::PermissionDenied {
-                        eprintln!("Tips: Run the program with sudo privileges. {}", path);
+                    if !error_logged {
+                        eprintln!("Puissance indisponible, lecture RAPL impossible ({path}) : {e}");
+                        error_logged = true;
                     }
-                    // Si le fichier n'existe pas (ex: pas de support RAPL), on attend avant de réessayer
-                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    std::thread::sleep(std::time::Duration::from_secs(60));
                 }
             }
         }
@@ -54,6 +57,7 @@ async fn main() {
     dotenv::dotenv().ok();
 
     monitor_consumption();
+    metrics::start();
     system::start_docker_polling();
 
     let app = Router::new()
@@ -66,7 +70,6 @@ async fn main() {
         .route("/download", post(download::download_handler))
         .route("/download/stop", post(download::stop_download_handler))
         .route("/download/clear", post(download::clear_completed_handler))
-        .route("/download/logs", get(download::get_download_logs))
         .route("/download/logs/{id}/stream", get(download::task_log_sse))
         .route("/browse", get(browse::browse_handler))
         // Serves files from the "static" directory at the "/static" URL path

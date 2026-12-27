@@ -1,19 +1,27 @@
 use axum::{
-    extract::Path,
+    extract::{Path, Query},
     http::{StatusCode, HeaderMap},
     response::IntoResponse,
 };
+use serde::Deserialize;
 use std::net::TcpStream;
 use std::process::Command;
 use std::time::Duration;
-use sysinfo::{System, Components, Disks};
+use sysinfo::{Disks, ProcessesToUpdate, System};
 use std::collections::{HashMap, HashSet};
-use crate::utils;
-use crate::state::{SYS, COMPONENTS, DISKS, POWER_CONSUMPTION, NET_DATA, NETWORKS, DOCKER_CACHE, SERVICE_CACHE, CachedContainerInfo, CachedServiceStatus};
-use crate::templates::{DashboardTemplate, DiskInfo, ProcessInfo, NetworkInfo, ContainerInfo};
+use crate::{charts, docker, metrics, utils};
+use crate::docker::Container;
+use crate::metrics::{Bucket, Live, Metrics};
+use crate::state::{SYS, METRICS, DISKS, POWER_CONSUMPTION, CONTAINERS, SERVICES, ServiceStatus};
+use crate::templates::{Content, DashboardTemplate, DiskInfo, FilesystemInfo, InterfaceInfo, MemoryInfo, Overview, ProcessInfo, ServiceInfo};
 use crate::auth::check_auth;
 
-
+/// Seuil au-delà duquel un disque est signalé comme presque plein.
+const DISK_ALERT_PCT: u32 = 90;
+/// Lignes affichées dans la carte Conteneurs de la vue d'ensemble, comme sur la maquette.
+const OVERVIEW_CONTAINERS: usize = 7;
+/// Nombre de processus retenus pour chaque critère (CPU, mémoire).
+const TOP_PROCESSES: usize = 30;
 
 pub async fn shutdown_handler(headers: HeaderMap) -> impl IntoResponse {
     if !check_auth(&headers) {
@@ -48,243 +56,238 @@ pub async fn reboot_handler(headers: HeaderMap) -> impl IntoResponse {
 
 pub fn start_docker_polling() {
     std::thread::spawn(|| loop {
-        let containers = poll_docker_containers();
-        *DOCKER_CACHE.lock().unwrap() = containers;
-
-        let status = poll_service_status();
-        *SERVICE_CACHE.lock().unwrap() = status;
+        let containers = docker::list();
+        let running = |name: &str| containers.iter().any(|c| c.name == name && c.running);
+        let status = ServiceStatus {
+            custom_web: running("custom-web"),
+            declin_discord: running("declin-discord"),
+            trading: check_trading_status(),
+            samba: tcp_up("127.0.0.1:445"),
+            minidlna: tcp_up("127.0.0.1:8200"),
+        };
+        *SERVICES.lock().unwrap() = status;
+        *CONTAINERS.lock().unwrap() = containers;
 
         std::thread::sleep(Duration::from_secs(5));
     });
 }
 
-pub async fn dashboard_handler(headers: HeaderMap) -> impl IntoResponse {
-    let mut sys = SYS.lock().unwrap();
-    sys.refresh_all();
+#[derive(Deserialize)]
+pub struct DashboardQuery {
+    tab: Option<String>,
+    range: Option<String>,
+}
 
-    let mut components = COMPONENTS.lock().unwrap();
-    components.refresh(true);
+pub async fn dashboard_handler(Query(query): Query<DashboardQuery>, headers: HeaderMap) -> impl IntoResponse {
+    let (range, range_secs, range_label) = match query.range.as_deref() {
+        Some("24h") => ("24h", 86_400, "dernières 24 heures"),
+        Some("7j") => ("7j", 7 * 86_400, "7 derniers jours"),
+        Some("30j") => ("30j", 30 * 86_400, "30 derniers jours"),
+        _ => ("1h", 3_600, "dernière heure"),
+    };
+    let is_authenticated = check_auth(&headers);
 
     let mut disks = DISKS.lock().unwrap();
     disks.refresh(true);
 
-    let (cpu_usage, cpu_model, cpu_temp, cpu_temp_val) = get_cpu_info(&sys, &components);
-    let (total_memory, used_memory, memory_percentage) = get_memory_info(&sys);
-    let disks_info = get_disks_info(&disks);
-    let top_cpu = get_top_cpu_processes(&sys);
-    let top_mem = get_top_mem_processes(&sys);
-    let network = get_network_info();
-
-    let containers = {
-        let cache = DOCKER_CACHE.lock().unwrap();
-        cache.iter().map(|c| ContainerInfo {
-            name: c.name.clone(),
-            is_running: c.is_running,
-            cpu: c.cpu.clone(),
-            memory: c.memory.clone(),
-            net_io: c.net_io.clone(),
-        }).collect::<Vec<_>>()
+    let now = metrics::now();
+    let (tab, content) = match query.tab.as_deref() {
+        Some("processus") => {
+            let (count, rows) = get_processes();
+            ("processus", Content::Processes { count, rows })
+        }
+        Some("stockage") => ("stockage", Content::Storage(get_filesystems(&disks))),
+        Some("reseau") => {
+            let metrics = METRICS.lock().unwrap();
+            let columns = metrics.columns(range_secs, now);
+            ("reseau", Content::Network {
+                chart: charts::network(&columns, &metrics.live, 1336.0, 80.0),
+                interfaces: get_interfaces(&metrics.live, is_authenticated),
+            })
+        }
+        Some("conteneurs") => {
+            let rows = CONTAINERS.lock().unwrap().clone();
+            ("conteneurs", Content::Containers { summary: summarize(&rows), rows })
+        }
+        Some("telechargements") => ("telechargements", Content::Downloads),
+        _ => {
+            let metrics = METRICS.lock().unwrap();
+            let columns = metrics.columns(range_secs, now);
+            ("ensemble", Content::Overview(Box::new(get_overview(&metrics, &columns, now))))
+        }
     };
-    let (declin_web_status, declin_discord_status, trading_status, samba_status, minidlna_status) = {
-        let s = SERVICE_CACHE.lock().unwrap();
-        (s.declin_web, s.declin_discord, s.trading, s.samba, s.minidlna)
-    };
 
-    let power_val = *POWER_CONSUMPTION.lock().unwrap();
-    let server_power = format!("{:.2} W", power_val);
-    let uptime_str = format_uptime(System::uptime());
-
-    let is_authenticated = check_auth(&headers);
-
+    let path = |key: &str, default: &str| std::env::var(key).unwrap_or_else(|_| default.to_string());
     DashboardTemplate {
-        cpu_usage,
-        cpu_model,
-        cpu_temp,
-        cpu_temp_val,
-        total_memory,
-        used_memory,
-        memory_percentage,
-        disks: disks_info,
-        top_cpu,
-        top_mem,
-        network,
-        containers,
-        declin_web_status,
-        declin_discord_status,
-        trading_status,
-        samba_status,
-        minidlna_status,
+        hostname: System::host_name()
+            .and_then(|name| name.split('.').next().map(str::to_string))
+            .unwrap_or_else(|| "serveur".to_string()),
+        uptime: format_uptime(System::uptime()),
         is_authenticated,
-        server_power,
-        uptime_str,
-        path_video: std::env::var("VIDEO_PATH").unwrap_or_else(|_| "/stockage/videos".to_string()),
-        path_film: std::env::var("MOVIE_PATH").unwrap_or_else(|_| "/stockage/videos/films".to_string()),
-        path_download: std::env::var("DOWNLOAD_PATH").unwrap_or_else(|_| "/stockage/telechargements".to_string()),
+        tab,
+        range,
+        range_label,
+        disks: get_disks_info(&disks),
+        content,
+        path_video: path("VIDEO_PATH", "/stockage/videos"),
+        path_film: path("MOVIE_PATH", "/stockage/videos/films"),
+        path_download: path("DOWNLOAD_PATH", "/stockage/telechargements"),
     }
 }
 
-fn get_network_info() -> NetworkInfo {
-    let mut networks = NETWORKS.lock().unwrap();
-    networks.refresh(true);
-    
-    let mut current_rx = 0;
-    let mut current_tx = 0;
+fn get_overview(metrics: &Metrics, columns: &[Bucket], now: u64) -> Overview {
+    let live = &metrics.live;
+    let power = *POWER_CONSUMPTION.lock().unwrap();
+    let load = System::load_average();
+    let mut containers = CONTAINERS.lock().unwrap().clone();
+    let (containers_total, containers_summary) = (containers.len(), summarize(&containers));
+    containers.sort_by_key(|c| std::cmp::Reverse(c.memory));
+    containers.truncate(OVERVIEW_CONTAINERS);
 
-    for (_, data) in networks.iter() {
-        current_rx += data.received();
-        current_tx += data.transmitted();
-    }
-
-    let mut last_data = NET_DATA.lock().unwrap();
-    let rx_speed = if current_rx >= last_data.0 { current_rx - last_data.0 } else { 0 };
-    let tx_speed = if current_tx >= last_data.1 { current_tx - last_data.1 } else { 0 };
-    
-    *last_data = (current_rx, current_tx);
-
-    NetworkInfo {
-        rx_speed: format!("{}/s", utils::human_readable_bytes(rx_speed)),
-        tx_speed: format!("{}/s", utils::human_readable_bytes(tx_speed)),
-        rx_val: rx_speed,
-        tx_val: tx_speed,
+    Overview {
+        cpu_usage: live.cpu_usage.round() as u32,
+        cpu_description: describe_cpu(live),
+        cpu_temp: live.sensors.iter()
+            .find(|s| s.name == "CPU")
+            .map_or("–".to_string(), |s| format!("{:.0} °C", s.value)),
+        // Reste à 0 tant que RAPL n'est pas lisible.
+        server_power: if power > 0.0 { format!("{power:.0} W") } else { "–".to_string() },
+        load_1: format!("{:.2}", load.one).replace('.', ","),
+        load_15: format!("{:.2}", load.fifteen).replace('.', ","),
+        heatmap: charts::heatmap(columns, &live.cores),
+        memory: get_memory_info(live),
+        network: charts::network(columns, live, 520.0, 40.0),
+        temperatures: (!live.sensors.is_empty()).then(|| charts::temperatures(metrics, now)),
+        containers,
+        containers_total,
+        containers_summary,
+        services: get_services(*SERVICES.lock().unwrap()),
     }
 }
 
-fn poll_docker_containers() -> Vec<CachedContainerInfo> {
-    let output = Command::new("docker")
-        .args([
-            "stats",
-            "--no-stream",
-            "--format",
-            "{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}|{{.NetIO}}"
-        ])
-        .output();
+fn get_services(status: ServiceStatus) -> Vec<ServiceInfo> {
+    [
+        ("Custom Web", status.custom_web, "custom-web/start", "custom-web/stop"),
+        ("Declin Discord", status.declin_discord, "declin-discord/start", "declin-discord/stop"),
+        ("Trading Discord", status.trading, "declin-discord/trading-enable", "declin-discord/trading-disable"),
+        ("Samba", status.samba, "samba/start", "samba/stop"),
+        ("MiniDLNA", status.minidlna, "minidlna/start", "minidlna/stop"),
+    ]
+    .into_iter()
+    .map(|(name, running, start, stop)| ServiceInfo { name, running, toggle: if running { stop } else { start } })
+    .collect()
+}
 
-    let mut stats_map = HashMap::new();
-    if let Ok(o) = output {
-        for line in String::from_utf8_lossy(&o.stdout).lines() {
-            let parts: Vec<&str> = line.split('|').collect();
-            if parts.len() == 4 {
-                stats_map.insert(parts[0].to_string(), (
-                    parts[1].to_string(),
-                    parts[2].to_string(),
-                    parts[3].to_string(),
-                ));
+fn summarize(containers: &[Container]) -> String {
+    let running = containers.iter().filter(|c| c.running).count();
+    let stopped = containers.len() - running;
+    let plural = |n: usize| if n > 1 { "s" } else { "" };
+    format!("{running} actif{}, {stopped} arrêté{}", plural(running), plural(stopped))
+}
+
+/// Les plus gourmands en CPU et en mémoire, pour que le tri par l'une ou l'autre colonne soit juste.
+fn get_processes() -> (usize, Vec<ProcessInfo>) {
+    let mut sys = SYS.lock().unwrap();
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+    let total = METRICS.lock().unwrap().live.memory_total.max(1);
+    // Sous Linux, sysinfo liste aussi les threads.
+    let mut rows: Vec<ProcessInfo> = sys.processes().values()
+        .filter(|p| p.thread_kind().is_none())
+        .map(|p| ProcessInfo {
+            name: p.name().to_string_lossy().into_owned(),
+            pid: p.pid().as_u32(),
+            cpu: p.cpu_usage(),
+            memory: p.memory(),
+            memory_pct: p.memory() as f64 / total as f64 * 100.0,
+            run_time: p.run_time(),
+        })
+        .collect();
+    let count = rows.len();
+    rows.sort_by_key(|p| std::cmp::Reverse(p.memory));
+    let split = rows.len().min(TOP_PROCESSES);
+    let mut others = rows.split_off(split);
+    others.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));
+    rows.extend(others.into_iter().take(TOP_PROCESSES));
+    rows.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));
+    (count, rows)
+}
+
+fn is_real_filesystem(kind: &str) -> bool {
+    !["squashfs", "tmpfs", "overlay", "devtmpfs", "efivarfs"].contains(&kind)
+}
+
+fn get_filesystems(disks: &Disks) -> Vec<FilesystemInfo> {
+    // Dans le conteneur (pid: host), les vrais points de montage sont ceux du processus 1.
+    let host_mounts = std::fs::read_to_string("/proc/1/mounts").unwrap_or_default();
+    let host_mount = |device: &str| host_mounts.lines()
+        .filter_map(|line| line.split_once(' '))
+        .find(|(name, _)| *name == device)
+        .and_then(|(_, rest)| rest.split(' ').next())
+        .map(str::to_string);
+
+    let mut seen = HashSet::new();
+    let mut result: Vec<FilesystemInfo> = disks.iter()
+        .filter(|d| is_real_filesystem(&d.file_system().to_string_lossy()))
+        .filter(|d| seen.insert(d.name().to_os_string()))
+        .map(|d| {
+            let device = d.name().to_string_lossy().into_owned();
+            let used = d.total_space().saturating_sub(d.available_space());
+            FilesystemInfo {
+                mount: host_mount(&device).unwrap_or_else(|| d.mount_point().display().to_string()),
+                device,
+                kind: d.file_system().to_string_lossy().into_owned(),
+                used,
+                available: d.available_space(),
+                total: d.total_space(),
+                percentage: utils::percentage(used, d.total_space()),
             }
-        }
-    }
-
-    let ps_output = Command::new("docker")
-        .args(["ps", "-a", "--format", "{{.Names}}|{{.State}}"])
-        .output();
-
-    match ps_output {
-        Ok(o) => {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .filter(|line| !line.is_empty())
-                .map(|line| {
-                    let parts: Vec<&str> = line.split('|').collect();
-                    let name = parts.get(0).unwrap_or(&"unknown").to_string();
-                    let (cpu, mem, net) = stats_map.get(&name)
-                        .cloned()
-                        .unwrap_or(("--".into(), "-- / --".into(), "-- / --".into()));
-
-                    CachedContainerInfo {
-                        name,
-                        is_running: parts.get(1).map(|&s| s == "running").unwrap_or(false),
-                        cpu,
-                        memory: mem,
-                        net_io: net,
-                    }
-                })
-                .collect()
-        }
-        Err(_) => Vec::new(),
-    }
+        })
+        .collect();
+    result.sort_by(|a, b| a.mount.cmp(&b.mount));
+    result
 }
 
-fn get_top_cpu_processes(sys: &System) -> Vec<ProcessInfo> {
-    let mut processes: Vec<_> = sys.processes().values().collect();
-    processes.sort_by(|a, b| b.cpu_usage().partial_cmp(&a.cpu_usage()).unwrap_or(std::cmp::Ordering::Equal));
-
-    let total_mem = sys.total_memory() as f64;
-
-    processes.iter().take(5).map(|p| {
-        let mem_pct = if total_mem > 0.0 { (p.memory() as f64 / total_mem) * 100.0 } else { 0.0 };
-        ProcessInfo {
-            name: p.name().to_string_lossy().to_string(),
-            memory: utils::human_readable_bytes(p.memory()),
-            cpu: format!("{:.1}%", p.cpu_usage()),
-            memory_pct: format!("{:.1}%", mem_pct),
-        }
-    }).collect()
-}
-
-fn get_top_mem_processes(sys: &System) -> Vec<ProcessInfo> {
-    let mut processes: Vec<_> = sys.processes().values().collect();
-    processes.sort_by_key(|p| p.memory());
-    processes.reverse();
-
-    let total_mem = sys.total_memory() as f64;
-
-    processes.iter().take(5).map(|p| {
-        let mem_pct = if total_mem > 0.0 { (p.memory() as f64 / total_mem) * 100.0 } else { 0.0 };
-        ProcessInfo {
-            name: p.name().to_string_lossy().to_string(),
-            memory: utils::human_readable_bytes(p.memory()),
-            cpu: format!("{:.1}%", p.cpu_usage()),
-            memory_pct: format!("{:.1}%", mem_pct),
-        }
+fn get_interfaces(live: &Live, is_authenticated: bool) -> Vec<InterfaceInfo> {
+    live.interfaces.iter().map(|i| InterfaceInfo {
+        name: i.name.clone(),
+        addresses: if is_authenticated { i.addresses.join(", ") } else { String::new() },
+        rx: i.rx,
+        tx: i.tx,
+        total_rx: i.total_rx,
+        total_tx: i.total_tx,
+        errors: i.errors,
     }).collect()
 }
 
 fn format_uptime(secs: u64) -> String {
-    let days = secs / 86400;
-    let hours = (secs % 86400) / 3600;
-    let mins = (secs % 3600) / 60;
-    if days > 0 {
-        format!("{}j {}h {}m", days, hours, mins)
-    } else if hours > 0 {
-        format!("{}h {}m", hours, mins)
-    } else {
-        format!("{}m", mins)
+    match secs / 86_400 {
+        0 => utils::duration(secs),
+        1 => "1 jour".to_string(),
+        days => format!("{days} jours"),
     }
 }
 
-fn get_cpu_info(sys: &System, components: &Components) -> (u32, String, String, f32) {
-    let usage = sys.global_cpu_usage() as u32;
-    
-    let model = sys.cpus().first()
-        .map(|cpu| cpu.brand().to_string())
-        .unwrap_or_else(|| "Unknown".to_string());
-
-    let mut temp_val = 0.0;
-    for component in components.iter() {
-        let label = component.label().to_lowercase();
-        if label.contains("cpu") || label.contains("core") || label.contains("package") || label.contains("tctl") {
-            if let Some(t) = component.temperature(){ // sysinfo retourne f32
-            if t > temp_val {
-                temp_val = t;
-            }
-        }
-        }
+fn describe_cpu(live: &Live) -> String {
+    let cores = System::physical_core_count().unwrap_or(live.cores.len());
+    let mut text = format!("{}, {} cœurs", live.cpu_model, cores);
+    if live.cpu_frequency_mhz > 0 {
+        text += &format!(" à {} GHz", utils::decimal(live.cpu_frequency_mhz as f64 / 1000.0));
     }
-    let temp = format!("{:.0}°C", temp_val);
-
-    (usage, model, temp, temp_val)
+    text
 }
 
-fn get_memory_info(sys: &System) -> (String, String, u32) {
-    let total_mem = utils::human_readable_bytes(sys.total_memory());
-    let used_mem = utils::human_readable_bytes(sys.used_memory());
-    
-    let mem_pct = if sys.total_memory() > 0 {
-        ((sys.used_memory() as f64 / sys.total_memory() as f64) * 100.0) as u32
-    } else {
-        0
-    };
-    
-    (total_mem, used_mem, mem_pct)
+fn get_memory_info(live: &Live) -> MemoryInfo {
+    let total = live.memory_total;
+    let free = live.memory_free.min(total.saturating_sub(live.memory_used));
+    let cache = total.saturating_sub(live.memory_used + free);
+    MemoryInfo {
+        total: utils::memory(total),
+        used: utils::memory(live.memory_used),
+        cache: utils::memory(cache),
+        free: utils::memory(free),
+        used_pct: utils::percentage(live.memory_used, total),
+        cache_pct: utils::percentage(cache, total),
+    }
 }
 
 fn get_disks_info(disks: &Disks) -> Vec<DiskInfo> {
@@ -357,17 +360,12 @@ fn get_disks_info(disks: &Disks) -> Vec<DiskInfo> {
     }
 
     let mut result: Vec<DiskInfo> = disk_map.into_iter().map(|(name, (total, used))| {
-        let percentage = if total > 0 {
-            ((used as f64 / total as f64) * 100.0) as u32
-        } else {
-            0
-        };
-        
+        let percentage = utils::percentage(used, total);
         DiskInfo {
-            name,
-            total: utils::human_readable_bytes(total),
-            used: utils::human_readable_bytes(used),
+            name: name.trim_start_matches("/dev/").to_string(),
+            usage: utils::disk_ratio(used, total),
             percentage,
+            nearly_full: percentage >= DISK_ALERT_PCT,
         }
     }).collect();
 
@@ -379,30 +377,12 @@ fn tcp_up(addr: &str) -> bool {
     TcpStream::connect_timeout(&addr.parse().unwrap(), Duration::from_millis(300)).is_ok()
 }
 
-fn check_declin_web_status(container_name: &str) -> bool {
-    Command::new("docker")
-        .args(["inspect", "--format={{.State.Running}}", container_name])
-        .output()
-        .map(|o| o.stdout.starts_with(b"true"))
-        .unwrap_or(false)
-}
-
 fn check_trading_status() -> bool {
     Command::new("docker")
         .args(["inspect", "declin-discord", "--format", "{{range .Config.Env}}{{println .}}{{end}}"])
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| l == "ENABLE_TRADING=true"))
         .unwrap_or(false)
-}
-
-fn poll_service_status() -> CachedServiceStatus {
-    CachedServiceStatus {
-        declin_web:     check_declin_web_status("declin-web"),
-        declin_discord: check_declin_web_status("declin-discord"),
-        trading:        check_trading_status(),
-        samba:          tcp_up("127.0.0.1:445"),
-        minidlna:       tcp_up("127.0.0.1:8200"),
-    }
 }
 
 pub async fn service_handler(Path((service, action)): Path<(String, String)>, headers: HeaderMap) -> impl IntoResponse {
@@ -428,18 +408,15 @@ pub async fn service_handler(Path((service, action)): Path<(String, String)>, he
         };
     }
 
-    if service == "declin-web" {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
-        let path = std::env::var("DECLIN_WEB_PATH")
-            .unwrap_or_else(|_| format!("{}/izeria/declin-web", home));
-        let args: &[&str] = match action.as_str() {
-            "start" => &["compose", "--profile", "mt5", "up", "-d", "--build"],
-            "stop"  => &["compose", "--profile", "mt5", "down"],
+    if service == "custom-web" {
+        let action = match action.as_str() {
+            "start" => "start",
+            "stop" => "stop",
             _ => return (StatusCode::BAD_REQUEST, "Invalid action").into_response(),
         };
-        return match Command::new("docker").args(args).current_dir(&path).status() {
-            Ok(status) if status.success() => StatusCode::OK.into_response(),
-            _ => (StatusCode::INTERNAL_SERVER_ERROR, "Command failed").into_response(),
+        return match docker::control_project("custom-web", action) {
+            Ok(()) => StatusCode::OK.into_response(),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
         };
     }
 

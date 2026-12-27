@@ -1,6 +1,8 @@
 use std::sync::Mutex;
-use sysinfo::{System, Components, Disks, Networks};
+use sysinfo::{System, Disks};
 use lazy_static::lazy_static;
+use crate::docker::Container;
+use crate::metrics::Metrics;
 
 pub struct DownloadTask {
     pub id: u32,
@@ -32,16 +34,9 @@ impl DownloadState {
     }
 }
 
-pub struct CachedContainerInfo {
-    pub name: String,
-    pub is_running: bool,
-    pub cpu: String,
-    pub memory: String,
-    pub net_io: String,
-}
-
-pub struct CachedServiceStatus {
-    pub declin_web: bool,
+#[derive(Clone, Copy, Default)]
+pub struct ServiceStatus {
+    pub custom_web: bool,
     pub declin_discord: bool,
     pub trading: bool,
     pub samba: bool,
@@ -50,21 +45,13 @@ pub struct CachedServiceStatus {
 
 lazy_static! {
     pub static ref SYS: Mutex<System> = Mutex::new(System::new_all());
-    pub static ref COMPONENTS: Mutex<Components> = Mutex::new(Components::new_with_refreshed_list());
+    pub static ref METRICS: Mutex<Metrics> = Mutex::new(Metrics::default());
     pub static ref DISKS: Mutex<Disks> = Mutex::new(Disks::new_with_refreshed_list());
-    pub static ref NETWORKS: Mutex<Networks> = Mutex::new(Networks::new_with_refreshed_list());
     pub static ref DOWNLOAD_STATE: Mutex<DownloadState> = Mutex::new(DownloadState {
         tasks: Vec::new(),
         next_id: 0,
     });
     pub static ref POWER_CONSUMPTION: Mutex<f32> = Mutex::new(0.0);
-    pub static ref NET_DATA: Mutex<(u64, u64)> = Mutex::new((0, 0));
-    pub static ref DOCKER_CACHE: Mutex<Vec<CachedContainerInfo>> = Mutex::new(Vec::new());
-    pub static ref SERVICE_CACHE: Mutex<CachedServiceStatus> = Mutex::new(CachedServiceStatus {
-        declin_web: false,
-        declin_discord: false,
-        trading: false,
-        samba: false,
-        minidlna: false,
-    });
+    pub static ref CONTAINERS: Mutex<Vec<Container>> = Mutex::new(Vec::new());
+    pub static ref SERVICES: Mutex<ServiceStatus> = Mutex::new(ServiceStatus::default());
 }

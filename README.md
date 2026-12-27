@@ -4,15 +4,14 @@ A lightweight, self-hosted dashboard written in Rust to monitor server statistic
 
 ## Features
 
-- **System Monitoring**: Real-time tracking of CPU usage, CPU temperature, RAM usage, and Disk space.
-- **Power Consumption**: Real-time power usage estimation using Intel RAPL (Running Average Power Limit).
-- **Service Management**: View status and Start/Stop specific services (e.g., Samba, MiniDLNA, custom bots).
-- **Download Manager**:
-  - Downloads videos using `yt-dlp` (automatically detects YouTube/video URLs).
-  - Downloads generic files using `wget`.
-  - Categorizes downloads into Movies, Videos, or general Downloads.
-- **System Control**: Remote Shutdown and Reboot.
-- **Authentication**: Basic session-based access control.
+- **Overview**: CPU load per core, memory, network throughput, temperatures, storage, containers and services on one page.
+- **Detail tabs**: processes, file systems, network interfaces and Docker containers, with sortable columns.
+- **History**: 1 h, 24 h, 7 d or 30 d. Kept in memory: it restarts empty with the server.
+- **Power Consumption**: Estimated from Intel RAPL (Running Average Power Limit).
+- **Services**: Start/stop Custom Web, Declin Discord (and its trading mode), Samba and MiniDLNA.
+- **Download Manager**: `yt-dlp` for YouTube and m3u8 URLs, `wget` for other files, several URLs at once.
+- **System Control**: Remote shutdown and reboot.
+- **Authentication**: One password (`ADMIN_PASSWORD`), random session tokens valid for 7 days. Restarting the server logs everyone out.
 
 ## Prerequisites
 
@@ -30,6 +29,7 @@ A lightweight, self-hosted dashboard written in Rust to monitor server statistic
 Create a `.env` file in the project root to configure download destinations:
 
 ```env
+ADMIN_PASSWORD=choose-a-long-password
 MOVIE_PATH=/stockage/videos/films
 VIDEO_PATH=/stockage/videos
 DOWNLOAD_PATH=/stockage/telechargements
@@ -64,20 +64,11 @@ your_user ALL=(ALL) NOPASSWD: /usr/bin/systemctl start *, /usr/bin/systemctl sto
 
 ## Deployment
 
-A `deploy.sh` script is provided to automate deployment to a remote server.
+The dashboard runs with Docker Compose. `deploy.sh` pulls `main` on the server and builds the image there, so the architecture of the machine you deploy from does not matter.
 
-1. **Configure Deployment**:
-   Edit `deploy.sh` and update the variables:
-   ```bash
-   SERVER="user@your-server.local"
-   DEST="/home/lucas/app/dashboard"
-   ```
+```bash
+git push
+./deploy.sh
+```
 
-2. **Deploy**:
-   ```bash
-   ./deploy.sh
-   ```
-   This script will:
-   - Compile the binary in release mode.
-   - Rsync the binary, templates, static assets, and `.env` file to the server.
-   - Restart the systemd service (assumes a service named `dashboard` exists).
+It connects to the `server` SSH alias and uses `/home/lucas/app/dashboard-server`. Override them with the `SERVER` and `DEST` environment variables. The `.env` file stays on the server.

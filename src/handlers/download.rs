@@ -15,50 +15,13 @@ use tokio_stream::StreamExt;
 use crate::state::DOWNLOAD_STATE;
 use crate::auth::check_auth;
 
-fn deserialize_string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    struct StringOrVec;
-
-    impl<'de> serde::de::Visitor<'de> for StringOrVec {
-        type Value = Vec<String>;
-
-        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("string or sequence of strings")
-        }
-
-        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-            Ok(vec![v.to_owned()])
-        }
-
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-            let mut v = Vec::new();
-            while let Some(s) = seq.next_element()? {
-                v.push(s);
-            }
-            Ok(v)
-        }
-    }
-
-    deserializer.deserialize_any(StringOrVec)
-}
-
-#[derive(Deserialize)]
-pub struct DownloadRequest {
-    #[serde(deserialize_with = "deserialize_string_or_vec")]
-    url: Vec<String>,
-    category: String,
-    custom_path: Option<String>,
-}
-
 #[derive(Deserialize)]
 pub struct StopRequest {
     task_id: u32,
 }
 
 
-pub async fn download_handler(headers: HeaderMap, Form(payload): Form<DownloadRequest>) -> impl IntoResponse {
+pub async fn download_handler(headers: HeaderMap, Form(fields): Form<Vec<(String, String)>>) -> impl IntoResponse {
     if !check_auth(&headers) {
         return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
     }
@@ -67,24 +30,26 @@ pub async fn download_handler(headers: HeaderMap, Form(payload): Form<DownloadRe
     let video_path = std::env::var("VIDEO_PATH").unwrap_or_else(|_| "/stockage/videos".to_string());
     let download_path = std::env::var("DOWNLOAD_PATH").unwrap_or_else(|_| "/stockage/telechargements".to_string());
 
-    let target_dir = match payload.category.as_str() {
+    // Liste de paires et non structure : `url` peut être répété, ce que serde_urlencoded refuse sinon.
+    let field = |name: &str| fields.iter().find(|(key, _)| key == name).map(|(_, value)| value.trim());
+
+    let target_dir = match field("category").unwrap_or_default() {
         "film" => movie_path,
         "video" => video_path,
-        "custom" => payload.custom_path
-            .filter(|p| !p.trim().is_empty())
-            .map(|p| p.trim().to_string())
-            .unwrap_or(download_path),
+        "custom" => field("custom_path")
+            .filter(|p| !p.is_empty())
+            .map_or(download_path, str::to_string),
         _ => download_path,
     };
 
-    let urls: Vec<String> = payload.url
-        .into_iter()
-        .map(|u| u.trim().to_string())
+    let urls: Vec<String> = fields.iter()
+        .filter(|(key, _)| key == "url")
+        .map(|(_, url)| url.trim().to_string())
         .filter(|u| !u.is_empty())
         .collect();
 
     if urls.is_empty() {
-        return Html("<div style='color:red;'>Aucune URL fournie.</div>").into_response();
+        return Html("<div class='error'>Aucune URL fournie.</div>").into_response();
     }
 
     let mut task_ids: Vec<u32> = Vec::new();
@@ -179,33 +144,31 @@ pub async fn download_handler(headers: HeaderMap, Form(payload): Form<DownloadRe
 
     // Retourne une carte par task avec log vide — SSE remplira les logs côté client
     let cards: String = task_ids.iter().map(|&id| {
-        let (url_display, url_escaped) = {
+        let url = {
             let state = DOWNLOAD_STATE.lock().unwrap();
-            let url = state.tasks.iter().find(|t| t.id == id)
-                .map(|t| t.url.clone())
-                .unwrap_or_default();
-            let escaped = url.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-            let display = if escaped.len() > 80 { format!("{}...", &escaped[..80]) } else { escaped.clone() };
-            (display, escaped)
+            state.tasks.iter().find(|t| t.id == id).map(|t| t.url.clone()).unwrap_or_default()
         };
-        format!(r#"<div class="task-card" id="task-card-{id}" style="margin-bottom:1rem;border:1px solid #333;border-radius:4px;padding:8px;">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:8px;">
-                <span id="task-badge-{id}" style="color:#4CAF50;font-family:monospace;font-size:0.8em;flex-shrink:0;">[EN COURS]</span>
-                <span style="font-family:monospace;font-size:0.8em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;" title="{url_escaped}">{url_display}</span>
-                <button id="task-stop-{id}" hx-post="/download/stop" hx-vals='{{"task_id":{id}}}' hx-swap="none" class="btn-shutdown" style="flex-shrink:0;font-size:0.8em;padding:3px 10px;background:#d9534f;">Stop</button>
+        let url = url.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+        format!(r#"<div class="task-card">
+            <div class="task-head">
+                <span id="task-badge-{id}" class="task-badge">En cours</span>
+                <span class="task-url" title="{url}">{url}</span>
+                <button id="task-stop-{id}" hx-post="/download/stop" hx-vals='{{"task_id":{id}}}' hx-swap="none" class="button danger">Arrêter</button>
             </div>
-            <div id="task-log-{id}" style="background:#1a1a1a;color:#ccc;padding:8px;border-radius:4px;height:200px;overflow-y:auto;font-family:monospace;font-size:0.82em;white-space:pre-wrap;"></div>
+            <div id="task-log-{id}" class="logs"></div>
         </div>
         <script>initTaskSSE({id});</script>"#)
     }).collect();
 
-    Html(format!(r#"<div id="download-tasks-container">{cards}
-        <button onclick="clearDoneTasks()" class="btn-primary" style="font-size:0.8em;padding:4px 12px;margin-top:4px;">Effacer terminés</button>
-    </div>"#)).into_response()
+    Html(cards).into_response()
 }
 
 // SSE : pousse les lignes de log au fur et à mesure pour un task donné
-pub async fn task_log_sse(Path(task_id): Path<u32>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+pub async fn task_log_sse(headers: HeaderMap, Path(task_id): Path<u32>) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, StatusCode> {
+    if !check_auth(&headers) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+
     let (tx, rx) = tokio::sync::mpsc::channel::<Event>(256);
 
     tokio::spawn(async move {
@@ -260,7 +223,7 @@ pub async fn task_log_sse(Path(task_id): Path<u32>) -> Sse<impl Stream<Item = Re
     });
 
     let stream = ReceiverStream::new(rx).map(Ok::<Event, Infallible>);
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
 pub async fn stop_download_handler(headers: HeaderMap, Form(payload): Form<StopRequest>) -> impl IntoResponse {
@@ -300,15 +263,3 @@ pub async fn clear_completed_handler(headers: HeaderMap) -> impl IntoResponse {
     state.tasks.retain(|t| t.is_running);
     "".into_response()
 }
-
-// Endpoint legacy conservé pour compatibilité (non utilisé par le front SSE)
-pub async fn get_download_logs() -> impl IntoResponse {
-    let state = DOWNLOAD_STATE.lock().unwrap();
-    let running_count = state.tasks.iter().filter(|t| t.is_running).count();
-    Html(format!(
-        r#"<span style="font-family:monospace;color:var(--text-muted);">{} actif(s), {} terminé(s)</span>"#,
-        running_count,
-        state.tasks.iter().filter(|t| !t.is_running).count()
-    )).into_response()
-}
-
