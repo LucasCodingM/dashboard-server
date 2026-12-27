@@ -1,0 +1,25 @@
+# Accès au dashboard (port 3000) : seulement les appareils du VPN wg0 listés ici.
+# Table séparée : ne touche ni aux règles de Docker, ni au SSH, ni aux autres ports.
+# Après modification : sudo systemctl restart dashboard-firewall
+
+table inet dashboard
+delete table inet dashboard
+
+table inet dashboard {
+    set allowed {
+        type ipv4_addr
+        elements = {
+            10.0.0.2, # Mac
+            10.0.0.3, # téléphone
+            10.0.0.7  # PC fixe
+        }
+    }
+
+    chain input {
+        type filter hook input priority filter - 10; policy accept;
+        # Chaque règle cite « tcp dport 3000 » : tout le reste, dont l'UDP du VPN, passe.
+        tcp dport 3000 iifname "lo" accept
+        tcp dport 3000 iifname "wg0" ip saddr @allowed accept
+        tcp dport 3000 counter drop
+    }
+}

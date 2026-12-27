@@ -1,4 +1,3 @@
-mod access;
 mod charts;
 mod docker;
 mod files;
@@ -9,10 +8,7 @@ mod templates;
 mod auth;
 mod handlers;
 
-use std::net::SocketAddr;
-
 use axum::{
-    middleware,
     routing::{get, post},
     Router,
 };
@@ -79,11 +75,9 @@ async fn main() {
         .route("/browse", get(browse::browse_handler))
         .nest("/files", explorer::routes())
         // Serves files from the "static" directory at the "/static" URL path
-        .nest_service("/static", ServeDir::new("static"))
-        // En dernier, pour couvrir toutes les routes ci-dessus.
-        .layer(middleware::from_fn_with_state(access::from_env(), access::restrict));
+        .nest_service("/static", ServeDir::new("static"));
 
     let listener = TcpListener::bind("0.0.0.0:3000").await.unwrap();
     println!("Server running on http://localhost:3000");
-    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+    axum::serve(listener, app).await.unwrap();
 }

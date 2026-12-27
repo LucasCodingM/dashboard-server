@@ -39,8 +39,6 @@ DOWNLOAD_PATH=/stockage/telechargements
 BROWSE_ROOT=/stockage
 # Read-only folders in the explorer, relative to BROWSE_ROOT (default shown)
 PROTECTED_PATHS=databases,immich_library
-# Only these addresses can open the dashboard (default: everyone). The machine itself is always allowed.
-ALLOWED_IPS=10.0.0.2,10.0.0.3,10.0.0.7
 ```
 
 ### Sudoers Setup
@@ -80,3 +78,7 @@ git push
 ```
 
 It connects to the `server` SSH alias and uses `/home/lucas/app/dashboard-server`. Override them with the `SERVER` and `DEST` environment variables. The `.env` file stays on the server.
+
+### Restricting access
+
+The dashboard listens on every interface. On the server, port 3000 is limited by a dedicated nftables table: `firewall/dashboard.nft` lists the allowed WireGuard addresses, and `firewall/dashboard-firewall.service` loads it at boot. They are installed as `/etc/dashboard-firewall.nft` and `/etc/systemd/system/dashboard-firewall.service`. `deploy.sh` does not update them.
