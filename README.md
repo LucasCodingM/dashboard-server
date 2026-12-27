@@ -39,6 +39,8 @@ DOWNLOAD_PATH=/stockage/telechargements
 BROWSE_ROOT=/stockage
 # Read-only folders in the explorer, relative to BROWSE_ROOT (default shown)
 PROTECTED_PATHS=databases,immich_library
+# Only these addresses can open the dashboard (default: everyone). The machine itself is always allowed.
+ALLOWED_IPS=10.0.0.2,10.0.0.3,10.0.0.7
 ```
 
 ### Sudoers Setup
