@@ -37,13 +37,13 @@ DOWNLOAD_PATH=/stockage/telechargements
 
 ### Sudoers Setup
 
-Since the application executes system commands (`systemctl`, `shutdown`, `reboot`), you should configure `sudo` to allow these without a password for the user running the dashboard.
+Only needed when running outside Docker. Since the application executes system commands (`systemctl`), you should configure `sudo` to allow these without a password for the user running the dashboard.
 
 Add the following to your `/etc/sudoers` (using `visudo`):
 
 ```bash
 # Replace 'your_user' with the user running the dashboard
-your_user ALL=(ALL) NOPASSWD: /usr/bin/systemctl start *, /usr/bin/systemctl stop *, /sbin/shutdown, /sbin/reboot
+your_user ALL=(ALL) NOPASSWD: /usr/bin/systemctl start *, /usr/bin/systemctl stop *, /usr/bin/systemctl poweroff, /usr/bin/systemctl reboot
 ```
 
 *Note: Reading RAPL power stats usually requires root privileges or specific read permissions on `/sys/class/powercap/intel-rapl/intel-rapl:0/energy_uj`.*

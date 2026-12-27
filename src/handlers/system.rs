@@ -23,19 +23,29 @@ const OVERVIEW_CONTAINERS: usize = 7;
 /// Nombre de processus retenus pour chaque critère (CPU, mémoire).
 const TOP_PROCESSES: usize = 30;
 
+/// `systemctl` sur la machine hôte. Dans le conteneur, ni `sudo` ni `systemctl` n'existent :
+/// on entre dans les espaces de noms du processus 1 (demande `pid: host` et `privileged`).
+fn host_systemctl(args: &[&str]) -> Command {
+    let in_docker = std::env::var("IS_DOCKER").is_ok_and(|value| value == "true");
+    let mut command = if in_docker {
+        let mut command = Command::new("nsenter");
+        command.args(["-t", "1", "-m", "-u", "-i", "-n", "-p", "--"]);
+        command
+    } else {
+        Command::new("sudo")
+    };
+    command.arg("systemctl").args(args);
+    command
+}
+
 pub async fn shutdown_handler(headers: HeaderMap) -> impl IntoResponse {
     if !check_auth(&headers) {
         return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
     }
 
-    match Command::new("sudo")
-        .arg("shutdown")
-        .arg("-h")
-        .arg("now")
-        .spawn()
-    {
-        Ok(_) => "Server is shutting down...".into_response(),
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Failed to execute shutdown command").into_response(),
+    match host_systemctl(&["poweroff"]).status() {
+        Ok(status) if status.success() => "Server is shutting down...".into_response(),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "Failed to execute shutdown command").into_response(),
     }
 }
 
@@ -44,12 +54,9 @@ pub async fn reboot_handler(headers: HeaderMap) -> impl IntoResponse {
         return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
     }
 
-    match Command::new("sudo")
-        .arg("reboot")
-        .spawn()
-    {
-        Ok(_) => "Server is rebooting...".into_response(),
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Failed to execute reboot command").into_response(),
+    match host_systemctl(&["reboot"]).status() {
+        Ok(status) if status.success() => "Server is rebooting...".into_response(),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "Failed to execute reboot command").into_response(),
     }
 }
 
@@ -432,12 +439,7 @@ pub async fn service_handler(Path((service, action)): Path<(String, String)>, he
         _ => return (StatusCode::BAD_REQUEST, "Invalid action").into_response(),
     };
 
-    match Command::new("sudo")
-        .arg("systemctl")
-        .arg(cmd)
-        .arg(service_name)
-        .status()
-    {
+    match host_systemctl(&[cmd, service_name]).status() {
         Ok(status) if status.success() => StatusCode::OK.into_response(),
         _ => (StatusCode::INTERNAL_SERVER_ERROR, "Command failed").into_response(),
     }
