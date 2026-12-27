@@ -17,6 +17,8 @@
         preview: null,
     };
     let request = 0; // seule la dernière navigation compte
+    let typing; // délai avant de lancer la recherche
+    let searching = null; // AbortController de la recherche en cours
 
     /* ---------- Échanges avec le serveur ---------- */
 
@@ -149,6 +151,7 @@
 
         $('ex-empty').hidden = entries.length > 0;
         $('ex-empty').textContent = state.trash ? 'La corbeille est vide.'
+            : searching ? 'Recherche en cours…'
             : state.query ? 'Aucun résultat.'
             : state.writable ? 'Dossier vide. Glissez des fichiers ici pour les envoyer.' : 'Dossier vide.';
         section.querySelectorAll('[data-order]').forEach((button) => {
@@ -195,16 +198,60 @@
 
     /* ---------- Navigation ---------- */
 
+    /** Affiche les résultats à mesure que le serveur les trouve. */
+    async function search(id) {
+        const controller = new AbortController();
+        const found = [];
+        const show = () => {
+            state.entries = [...found];
+            $('ex-status').textContent = `Recherche en cours… ${plural(found.length, 'résultat')}`;
+            renderRows();
+        };
+        searching = controller;
+        showError(null);
+        renderCrumbs();
+        show();
+        // Regroupe les arrivées : redessiner à chaque résultat serait trop lourd.
+        let shown = 0;
+        const timer = setInterval(() => {
+            if (found.length === shown || id !== request) return;
+            shown = found.length;
+            show();
+        }, 250);
+        try {
+            const response = await fetch(`/files/search?${query({ path: state.path, q: state.query, hidden: state.hidden })}`, { signal: controller.signal });
+            if (!response.ok) throw new Error(await response.text() || `Erreur ${response.status}`);
+            const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+            let rest = '';
+            for (;;) {
+                const { done, value } = await reader.read();
+                if (done) return found;
+                const lines = (rest + value).split('\n');
+                rest = lines.pop();
+                found.push(...lines.map((line) => JSON.parse(line)));
+            }
+        } catch (error) {
+            if (id === request) throw error;
+            return found; // remplacée par une autre navigation
+        } finally {
+            clearInterval(timer);
+            if (searching === controller) searching = null;
+        }
+    }
+
     async function load() {
         const id = ++request;
+        searching?.abort();
+        searching = null;
         let entries;
         let status;
         if (state.trash) {
             entries = (await call('trash')).map((item) => ({ ...item, path: item.id, modified: item.deleted }));
             status = 'Les éléments restent ici, et occupent de la place, jusqu’à leur suppression définitive.';
         } else if (state.query) {
-            entries = await call(`search?${query({ path: state.path, q: state.query })}`);
-            status = entries.length >= 300 ? 'Les 300 premiers résultats. Précisez la recherche.' : plural(entries.length, 'résultat');
+            entries = await search(id);
+            status = entries.length >= 300 ? 'Les 300 premiers résultats. Précisez la recherche' : plural(entries.length, 'résultat');
+            if (state.path === '/') status += '. Les dossiers en lecture seule ne sont pas inclus : ouvrez-les pour y chercher.';
         } else {
             const listing = await call(`list?${query({ path: state.path })}`);
             if (id !== request) return;
@@ -226,6 +273,7 @@
 
     async function open(path, { remember = true } = {}) {
         const previous = state.path;
+        clearTimeout(typing);
         Object.assign(state, { path, query: '', trash: false });
         state.selected.clear();
         $('ex-search').value = '';
@@ -317,7 +365,8 @@
         },
         toggleHidden() {
             state.hidden = !state.hidden;
-            renderRows();
+            if (state.query) load().catch(showError);
+            else renderRows();
         },
         unselect() {
             state.selected.clear();
@@ -401,13 +450,17 @@
         renderRows();
     });
 
-    let typing;
-    $('ex-search').addEventListener('input', (evt) => {
+    function startSearch() {
         clearTimeout(typing);
-        typing = setTimeout(() => {
-            state.query = evt.target.value.trim();
-            load().catch(showError);
-        }, 300);
+        state.query = $('ex-search').value.trim();
+        load().catch(showError);
+    }
+    $('ex-search').addEventListener('input', () => {
+        clearTimeout(typing);
+        typing = setTimeout(startSearch, 300);
+    });
+    $('ex-search').addEventListener('keydown', (evt) => {
+        if (evt.key === 'Enter') startSearch();
     });
 
     document.addEventListener('keydown', (evt) => {

@@ -1,7 +1,7 @@
 //! Opérations sur les fichiers, toujours confinées sous `BROWSE_ROOT`.
 //! Les chemins échangés avec le navigateur sont relatifs à cette racine (`/videos/films`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, symlink};
@@ -14,6 +14,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use lazy_static::lazy_static;
 use serde::Serialize;
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 /// Une corbeille par système de fichiers, pour que la mise à la corbeille soit un simple renommage.
 const TRASH: &str = ".corbeille";
@@ -295,28 +296,59 @@ pub fn list(space: &Space, path: &str) -> Result<Listing> {
     })
 }
 
-pub fn search(space: &Space, path: &str, query: &str) -> Result<Vec<Entry>> {
-    let query = query.trim().to_lowercase();
-    let mut results = Vec::new();
-    let mut pending = vec![space.directory(path)?];
-    while let Some(directory) = pending.pop() {
+/// Minuscules, sans accents, et `._-` lus comme des espaces : « ete » trouve « Été_2024 ».
+fn simplify(text: &str) -> String {
+    text.nfd()
+        .filter(|c| !is_combining_mark(*c))
+        .flat_map(char::to_lowercase)
+        .map(|c| if matches!(c, '.' | '_' | '-') { ' ' } else { c })
+        .collect()
+}
+
+/// Donne à `on_match` les éléments dont le nom contient tous les mots, les plus proches d'abord.
+/// S'arrête à `MAX_RESULTS` ou dès que `stopped` : parcourir tout le disque peut prendre une minute.
+pub fn search(
+    space: &Space,
+    directory: PathBuf,
+    query: &str,
+    hidden: bool,
+    stopped: impl Fn() -> bool,
+    mut on_match: impl FnMut(Entry),
+) {
+    let query = simplify(query);
+    let words: Vec<&str> = query.split_whitespace().collect();
+    if words.is_empty() {
+        return;
+    }
+    // Les données des applications noieraient les résultats : on ne les parcourt que depuis l'intérieur.
+    let skip_protected = !space.is_protected(&directory);
+    let mut found = 0;
+    let mut pending = VecDeque::from([directory]);
+    while let Some(directory) = pending.pop_front() {
         for child in fs::read_dir(directory).into_iter().flatten().flatten() {
-            let name = child.file_name().to_string_lossy().to_lowercase();
-            if is_hidden_by_app(&name) {
+            if stopped() {
+                return;
+            }
+            let name = child.file_name().to_string_lossy().into_owned();
+            if is_hidden_by_app(&name) || (!hidden && name.starts_with('.')) {
                 continue;
             }
-            if name.contains(&query) {
-                results.extend(entry(space, &child.path()));
-                if results.len() >= MAX_RESULTS {
-                    return Ok(results);
+            let path = child.path();
+            let simple = simplify(&name);
+            if words.iter().all(|word| simple.contains(word))
+                && let Some(entry) = entry(space, &path)
+            {
+                on_match(entry);
+                found += 1;
+                if found >= MAX_RESULTS {
+                    return;
                 }
             }
-            if child.file_type().is_ok_and(|t| t.is_dir()) {
-                pending.push(child.path());
+            if child.file_type().is_ok_and(|t| t.is_dir()) && !(skip_protected && space.is_protected(&path)) {
+                pending.push_back(path);
             }
         }
     }
-    Ok(results)
 }
 
 #[derive(Serialize, Default, Debug, PartialEq)]
@@ -889,6 +921,30 @@ mod tests {
             partial.finish(&name).unwrap();
         }
         assert!(s.has("docs/neuf/x/a.txt") && s.has("docs/neuf/x/a (2).txt"));
-        assert_eq!(search(&s.space, "/", "A (2)").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn searches_names_loosely() {
+        let s = Sandbox::new("search");
+        // « É » en deux caractères, comme l'écrivent les Mac.
+        for name in ["docs/E\u{301}te\u{301}_2024.JPG", "docs/sub/Le.Film.De.L'été.mkv", ".été", "databases/été"] {
+            fs::write(s.base.join("root").join(name), "").unwrap();
+        }
+        let find = |path: &str, query: &str, hidden: bool| {
+            let mut names = Vec::new();
+            search(&s.space, s.space.directory(path).unwrap(), query, hidden, || false, |e| names.push(e.path));
+            names
+        };
+        let all = find("/", "ete", false);
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert!(all[1].ends_with(".mkv"), "le plus proche d'abord");
+        assert_eq!(find("/", "ÉTÉ film", false).len(), 1);
+        assert_eq!(find("/", "ete", true).len(), 3);
+        assert_eq!(find("/databases", "ete", false).len(), 1);
+        assert!(find("/", " . ", false).is_empty());
+
+        let mut found = 0;
+        search(&s.space, s.space.directory("/").unwrap(), "ete", false, || true, |_| found += 1);
+        assert_eq!(found, 0);
     }
 }

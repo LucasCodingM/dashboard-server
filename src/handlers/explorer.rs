@@ -1,5 +1,6 @@
 //! Routes de l'explorateur de fichiers. Toutes exigent d'être connecté.
 
+use std::convert::Infallible;
 use std::path::PathBuf;
 use std::process::Stdio;
 
@@ -15,7 +16,7 @@ use axum::{
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 use tokio::io::AsyncWriteExt;
-use tokio_stream::StreamExt;
+use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 use tokio_util::io::ReaderStream;
 use tower_http::services::ServeFile;
 
@@ -67,6 +68,8 @@ struct PathQuery {
     #[serde(default)]
     name: String,
     #[serde(default)]
+    hidden: bool,
+    #[serde(default)]
     download: bool,
 }
 
@@ -74,8 +77,21 @@ async fn list(Query(query): Query<PathQuery>) -> Result<impl IntoResponse> {
     blocking(move |space| files::list(space, &query.path)).await.map(Json)
 }
 
+/// Un résultat JSON par ligne, envoyé dès qu'il est trouvé.
 async fn search(Query(query): Query<PathQuery>) -> Result<impl IntoResponse> {
-    blocking(move |space| files::search(space, &query.path, &query.q)).await.map(Json)
+    let PathQuery { path, q, hidden, .. } = query;
+    let (space, directory) = blocking(move |space| Ok((space.clone(), space.directory(&path)?))).await?;
+    let (sender, receiver) = tokio::sync::mpsc::channel::<std::result::Result<String, Infallible>>(64);
+    tokio::task::spawn_blocking(move || {
+        // Le canal se ferme quand le navigateur abandonne la recherche.
+        files::search(&space, directory, &q, hidden, || sender.is_closed(), |entry| {
+            if let Ok(line) = serde_json::to_string(&entry) {
+                let _ = sender.blocking_send(Ok(line + "\n"));
+            }
+        });
+    });
+    let headers = [(header::CONTENT_TYPE, "application/x-ndjson")];
+    Ok((headers, Body::from_stream(ReceiverStream::new(receiver))))
 }
 
 async fn usage(Query(query): Query<PathQuery>) -> Result<impl IntoResponse> {
