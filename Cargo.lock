@@ -139,10 +139,12 @@ dependencies = [
  "futures-util",
  "getrandom",
  "lazy_static",
+ "percent-encoding",
  "serde",
  "sysinfo",
  "tokio",
  "tokio-stream",
+ "tokio-util",
  "tower-http",
 ]
 

@@ -7,7 +7,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400..700&display=swap">
-    <link rel="stylesheet" href="/static/style.css?v=5.0.0">
+    <link rel="stylesheet" href="/static/style.css?v=6.0.0">
     <script src="https://unpkg.com/htmx.org@1.9.10"></script>
 </head>
 <body>
@@ -21,6 +21,7 @@
             <a class="tab{% if tab == "stockage" %} active{% endif %}" href="/?tab=stockage" data-tab="stockage">Stockage</a>
             <a class="tab{% if tab == "reseau" %} active{% endif %}" href="/?tab=reseau" data-tab="reseau">Réseau</a>
             <a class="tab{% if tab == "conteneurs" %} active{% endif %}" href="/?tab=conteneurs" data-tab="conteneurs">Conteneurs</a>
+            <a class="tab{% if tab == "fichiers" %} active{% endif %}" href="/?tab=fichiers" data-tab="fichiers">Fichiers</a>
             <a class="tab{% if tab == "telechargements" %} active{% endif %}" href="/?tab=telechargements" data-tab="telechargements">Téléchargements</a>
         </nav>
 
@@ -280,9 +281,86 @@
                 </table>
             </section>
 
-            {% when Content::Downloads %}
+            {% when Content::Persistent %}
             {% endmatch %}
         </div>
+
+        <section id="files" class="card explorer"{% if tab != "fichiers" %} hidden{% endif %}>
+            {% if is_authenticated %}
+            <div class="ex-bar">
+                <div id="ex-crumbs" role="navigation" aria-label="Emplacement"></div>
+                <input type="search" id="ex-search" placeholder="Rechercher ici et dans les sous-dossiers" aria-label="Rechercher">
+            </div>
+            <div class="ex-bar" id="ex-actions">
+                <button class="button small" data-do="newFolder" data-write>Nouveau dossier</button>
+                <button class="button small" data-do="newFile" data-write>Nouveau fichier</button>
+                <button class="button small" data-do="pickFiles" data-write>Envoyer des fichiers</button>
+                <button class="button small" data-do="pickFolder" data-write>Envoyer un dossier</button>
+                <button class="button small" data-do="paste" data-write hidden></button>
+                <button class="button small" data-do="toggleHidden">Fichiers cachés</button>
+                <button class="button small" data-do="openTrash">Corbeille</button>
+            </div>
+            <div class="ex-bar" id="ex-selection" hidden>
+                <strong id="ex-count"></strong>
+                <button class="button small" data-do="download">Télécharger</button>
+                <button class="button small" data-do="copy">Copier</button>
+                <button class="button small" data-do="cut" data-move>Couper</button>
+                <button class="button small" data-do="rename" data-move data-single>Renommer</button>
+                <button class="button small" data-do="usage" data-single>Taille</button>
+                <button class="button small danger" data-do="remove" data-move>Supprimer</button>
+                <button class="button small" data-do="unselect">Annuler la sélection</button>
+            </div>
+            <div class="ex-bar" id="ex-trash-actions" hidden>
+                <button class="button small" data-do="closeTrash">Retour aux fichiers</button>
+                <button class="button small" data-do="restore" data-picked>Restaurer</button>
+                <button class="button small danger" data-do="purge" data-picked>Supprimer définitivement</button>
+                <button class="button small danger" data-do="emptyTrash">Vider la corbeille</button>
+            </div>
+            <div id="ex-transfers" aria-live="polite"></div>
+            <p id="ex-message" class="error" role="alert" hidden></p>
+            <div id="ex-drop">
+                <table class="ex-table">
+                    <thead><tr>
+                        <th><input type="checkbox" id="ex-all" aria-label="Tout sélectionner"></th>
+                        <th><button data-order="name">Nom</button></th>
+                        <th><button data-order="size">Taille</button></th>
+                        <th><button data-order="modified">Modifié</button></th>
+                    </tr></thead>
+                    <tbody id="ex-rows"></tbody>
+                </table>
+                <p id="ex-empty" class="muted" hidden></p>
+            </div>
+            <p id="ex-status" class="muted"></p>
+            <input type="file" id="ex-files" multiple hidden>
+            <input type="file" id="ex-folder" webkitdirectory hidden>
+
+            <dialog id="ex-name">
+                <form method="dialog">
+                    <h2></h2>
+                    <input type="text" aria-label="Nom" required maxlength="255" autocomplete="off">
+                    <div class="url-row">
+                        <button type="button" class="button" data-do="closeName">Annuler</button>
+                        <button class="button" value="ok">Valider</button>
+                    </div>
+                </form>
+            </dialog>
+            <dialog id="ex-preview">
+                <div class="ex-bar">
+                    <h2></h2>
+                    <button class="button small" data-do="previous">Précédent</button>
+                    <button class="button small" data-do="next">Suivant</button>
+                    <button class="button small" data-do="save" hidden>Enregistrer</button>
+                    <a class="button small" download>Télécharger</a>
+                    <button class="button small" data-do="closePreview">Fermer</button>
+                </div>
+                <div id="ex-content"></div>
+                <p class="error" role="alert"></p>
+            </dialog>
+            {% else %}
+            <h2>Fichiers</h2>
+            <p class="muted">Connectez-vous pour accéder aux fichiers.</p>
+            {% endif %}
+        </section>
 
         <!-- Hors de #dashboard : le rafraîchissement ne doit pas effacer la saisie ni les journaux. -->
         <section id="downloads" class="card download"{% if tab != "telechargements" %} hidden{% endif %}>
@@ -331,6 +409,7 @@
     <div id="poller" hx-get="/" hx-trigger="every 1s, refresh" hx-vals="js:{tab: currentTab, range: currentRange}"
         hx-select="#dashboard" hx-target="#dashboard" hx-swap="outerHTML" hx-select-oob="#uptime,#alerts"></div>
 
-    <script src="/static/dashboard.js?v=8"></script>
+    <script src="/static/dashboard.js?v=9"></script>
+    {% if is_authenticated %}<script src="/static/files.js?v=1"></script>{% endif %}
 </body>
 </html>

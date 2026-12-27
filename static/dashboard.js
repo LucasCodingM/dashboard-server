@@ -28,7 +28,9 @@ function refresh() {
     });
     document.querySelector('.ranges').hidden = !['ensemble', 'reseau'].includes(currentTab);
     document.getElementById('downloads').hidden = currentTab !== 'telechargements';
+    document.getElementById('files').hidden = currentTab !== 'fichiers';
     history.replaceState(null, '', `/?tab=${currentTab}&range=${currentRange}`);
+    document.dispatchEvent(new CustomEvent('tabchange', { detail: currentTab }));
     htmx.trigger('#poller', 'refresh');
 }
 

@@ -20,6 +20,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     wget \
     ffmpeg \
+    zip \
  && rm -rf /var/lib/apt/lists/*
 
 # yt-dlp

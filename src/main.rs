@@ -1,5 +1,6 @@
 mod charts;
 mod docker;
+mod files;
 mod metrics;
 mod utils;
 mod state;
@@ -13,7 +14,7 @@ use axum::{
 };
 use tokio::net::TcpListener;
 use tower_http::services::ServeDir;
-use crate::{handlers::{authentification, browse, download, system}, state::POWER_CONSUMPTION};
+use crate::{handlers::{authentification, browse, download, explorer, system}, state::POWER_CONSUMPTION};
 
 
 fn monitor_consumption() {
@@ -72,6 +73,7 @@ async fn main() {
         .route("/download/clear", post(download::clear_completed_handler))
         .route("/download/logs/{id}/stream", get(download::task_log_sse))
         .route("/browse", get(browse::browse_handler))
+        .nest("/files", explorer::routes())
         // Serves files from the "static" directory at the "/static" URL path
         .nest_service("/static", ServeDir::new("static"));
 

@@ -10,6 +10,7 @@ A lightweight, self-hosted dashboard written in Rust to monitor server statistic
 - **Power Consumption**: Estimated from Intel RAPL (Running Average Power Limit).
 - **Services**: Start/stop Custom Web, Declin Discord (and its trading mode), Samba and MiniDLNA.
 - **Download Manager**: `yt-dlp` for YouTube and m3u8 URLs, `wget` for other files, several URLs at once.
+- **File Explorer**: browse, search, preview, edit text, upload (drag and drop, folders), download (folders as zip), copy, move, rename. Deleted items go to a trash folder (`.corbeille`, one per file system) until purged. Login required.
 - **System Control**: Remote shutdown and reboot.
 - **Authentication**: One password (`ADMIN_PASSWORD`), random session tokens valid for 7 days. Restarting the server logs everyone out.
 
@@ -20,6 +21,7 @@ A lightweight, self-hosted dashboard written in Rust to monitor server statistic
 - **External Tools**:
   - `yt-dlp`: For video downloading.
   - `wget`: For file downloading.
+  - `zip`: For downloading folders.
 - **Permissions**: The user running the application requires `sudo` privileges for specific commands.
 
 ## Configuration
@@ -33,6 +35,10 @@ ADMIN_PASSWORD=choose-a-long-password
 MOVIE_PATH=/stockage/videos/films
 VIDEO_PATH=/stockage/videos
 DOWNLOAD_PATH=/stockage/telechargements
+# Root of the file explorer
+BROWSE_ROOT=/stockage
+# Read-only folders in the explorer, relative to BROWSE_ROOT (default shown)
+PROTECTED_PATHS=databases,immich_library
 ```
 
 ### Sudoers Setup

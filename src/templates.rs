@@ -29,7 +29,8 @@ pub enum Content {
     Storage(Vec<FilesystemInfo>),
     Network { chart: String, interfaces: Vec<InterfaceInfo> },
     Containers { summary: String, rows: Vec<Container> },
-    Downloads,
+    /// Onglets dont le contenu vit hors de `#dashboard` (fichiers, téléchargements).
+    Persistent,
 }
 
 pub struct Overview {

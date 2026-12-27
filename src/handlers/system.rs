@@ -116,7 +116,8 @@ pub async fn dashboard_handler(Query(query): Query<DashboardQuery>, headers: Hea
             let rows = CONTAINERS.lock().unwrap().clone();
             ("conteneurs", Content::Containers { summary: summarize(&rows), rows })
         }
-        Some("telechargements") => ("telechargements", Content::Downloads),
+        Some("fichiers") => ("fichiers", Content::Persistent),
+        Some("telechargements") => ("telechargements", Content::Persistent),
         _ => {
             let metrics = METRICS.lock().unwrap();
             let columns = metrics.columns(range_secs, now);
